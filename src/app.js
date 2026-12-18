@@ -328,14 +328,30 @@ export class AegisApp {
         this._syncRedAlertState();
         if (wasPending || wasInactive) {
           this.showToast(
-            'Túnel VPN Android (AegisGuardVpnService) ativo e sincronizado.',
+            'Túnel VPN Android (AegisVpnService) ativo e sincronizado.',
             'success'
           );
         }
         return;
       }
 
+      const stoppedExternally = Boolean(detail.stoppedExternally);
       this._pendingNativeVpnPermission = false;
+      if (stoppedExternally && this.state.settings?.vpnActive) {
+        const current = this.state.settings || (await this.storage.getSettings());
+        this.state.settings = await this.storage.saveSettings({
+          ...current,
+          vpnActive: false,
+        });
+        this.visualizer.setActive(false);
+        this.telemetry?.setActive(false);
+        this.engine.startBackgroundLoop(false);
+        await this._syncBackgroundService();
+        this.showToast(
+          'Escudo VPN Android encerrado. Vigilância pausada.',
+          'warn'
+        );
+      }
       this.render();
       this._syncRedAlertState();
     });

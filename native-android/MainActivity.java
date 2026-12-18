@@ -1,78 +1,152 @@
 package com.hevertpereira.aegisai;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.net.VpnService;
+import android.os.Build;
 import android.os.Bundle;
 import android.webkit.WebView;
 
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.core.content.ContextCompat;
+
 import com.getcapacitor.BridgeActivity;
 
+import java.io.File;
+
 public class MainActivity extends BridgeActivity {
-    private static final int VPN_REQUEST_CODE = 7402;
+
+    private File pendingPolicyFile;
+    private AegisVpnBridge vpnBridge;
+    private boolean lastReportedRunning = false;
+
+    private final ActivityResultLauncher<Intent> vpnPermissionLauncher =
+        registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
+            if (result.getResultCode() == Activity.RESULT_OK) {
+                File file = pendingPolicyFile != null
+                    ? pendingPolicyFile
+                    : new File(getFilesDir(), AegisVpnBridge.POLICY_FILENAME);
+                launchAegisVpnService(file, AegisVpnService.ACTION_START);
+            } else {
+                lastReportedRunning = false;
+                notifyWebVpnState(false, true, false);
+            }
+        });
+
+    private final ActivityResultLauncher<String> notificationPermissionLauncher =
+        registerForActivityResult(new ActivityResultContracts.RequestPermission(), ignored -> {});
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(AegisBackgroundPlugin.class);
         super.onCreate(savedInstanceState);
-        injectVpnBridge();
-    }
 
-    private void injectVpnBridge() {
-        try {
+        vpnBridge = new AegisVpnBridge(
+            getApplicationContext(),
+            policyFile -> runOnUiThread(() -> prepareAndStartVpn(policyFile)),
+            policyFile -> runOnUiThread(() -> reloadAegisVpnPolicy(policyFile)),
+            () -> runOnUiThread(this::stopAegisVpnService),
+            AegisVpnService::isServiceRunning
+        );
+
+        if (getBridge() != null) {
             WebView webView = getBridge().getWebView();
-            AegisVpnBridge bridge = new AegisVpnBridge(this, new AegisVpnBridge.Callback() {
-                @Override
-                public void onRequestStart() {
-                    runOnUiThread(() -> prepareAndStartVpn());
-                }
-
-                @Override
-                public void onRequestStop() {
-                    Intent intent = new Intent(MainActivity.this, AegisVpnService.class);
-                    intent.setAction(AegisVpnService.ACTION_STOP);
-                    startService(intent);
-                }
-
-                @Override
-                public void onPolicyUpdated() {
-                    if (AegisVpnService.isRunning(MainActivity.this)) {
-                        Intent intent = new Intent(MainActivity.this, AegisVpnService.class);
-                        intent.setAction(AegisVpnService.ACTION_UPDATE_POLICY);
-                        startService(intent);
-                    }
-                }
-            });
-            webView.addJavascriptInterface(bridge, "AegisNativeVpn");
-        } catch (Exception ignored) {
-            // Interface web segue em modo simulacao se a ponte nao puder ser injetada.
+            if (webView != null) {
+                webView.addJavascriptInterface(vpnBridge, "AegisNativeVpn");
+            }
         }
+
+        AegisVpnService.setStateListener((running, stoppedExternally) -> {
+            lastReportedRunning = running;
+            notifyWebVpnState(running, false, stoppedExternally);
+        });
+
+        requestNotificationPermissionIfNeeded();
     }
 
-    private void prepareAndStartVpn() {
-        Intent prepare = VpnService.prepare(this);
-        if (prepare != null) {
-            startActivityForResult(prepare, VPN_REQUEST_CODE);
-        } else {
-            launchVpnService();
-        }
-    }
-
-    private void launchVpnService() {
-        Intent intent = new Intent(this, AegisVpnService.class);
-        intent.setAction(AegisVpnService.ACTION_START);
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            startForegroundService(intent);
-        } else {
-            startService(intent);
+    @Override
+    public void onResume() {
+        super.onResume();
+        boolean runningNow = AegisVpnService.isServiceRunning();
+        if (runningNow != lastReportedRunning) {
+            boolean stoppedExternally = lastReportedRunning && !runningNow;
+            lastReportedRunning = runningNow;
+            notifyWebVpnState(runningNow, false, stoppedExternally);
         }
     }
 
     @Override
-    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == VPN_REQUEST_CODE && resultCode == Activity.RESULT_OK) {
-            launchVpnService();
+    public void onDestroy() {
+        AegisVpnService.setStateListener(null);
+        super.onDestroy();
+    }
+
+    private void requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            boolean granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED;
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS);
+            }
         }
+    }
+
+    private void prepareAndStartVpn(File policyFile) {
+        pendingPolicyFile = policyFile;
+        if (AegisVpnService.isServiceRunning()) {
+            launchAegisVpnService(policyFile, AegisVpnService.ACTION_RELOAD);
+            return;
+        }
+        Intent prepIntent = VpnService.prepare(this);
+        if (prepIntent != null) {
+            vpnPermissionLauncher.launch(prepIntent);
+        } else {
+            launchAegisVpnService(policyFile, AegisVpnService.ACTION_START);
+        }
+    }
+
+    private void reloadAegisVpnPolicy(File policyFile) {
+        pendingPolicyFile = policyFile;
+        if (AegisVpnService.isServiceRunning()) {
+            launchAegisVpnService(policyFile, AegisVpnService.ACTION_RELOAD);
+        }
+    }
+
+    private void launchAegisVpnService(File policyFile, String action) {
+        Intent intent = new Intent(this, AegisVpnService.class);
+        intent.setAction(action);
+        if (policyFile != null) {
+            intent.putExtra(AegisVpnService.EXTRA_POLICY_PATH, policyFile.getAbsolutePath());
+        }
+        ContextCompat.startForegroundService(this, intent);
+    }
+
+    private void stopAegisVpnService() {
+        Intent intent = new Intent(this, AegisVpnService.class);
+        intent.setAction(AegisVpnService.ACTION_STOP);
+        startService(intent);
+        lastReportedRunning = false;
+        notifyWebVpnState(false, false, false);
+    }
+
+    private void notifyWebVpnState(boolean running, boolean permissionDenied, boolean stoppedExternally) {
+        if (getBridge() == null) return;
+        WebView webView = getBridge().getWebView();
+        if (webView == null) return;
+
+        final String script =
+            "window.dispatchEvent(new CustomEvent('aegis:native-vpn-state', {"
+                + " detail: { running: " + running
+                + ", permissionDenied: " + permissionDenied
+                + ", stoppedExternally: " + stoppedExternally
+                + " }"
+                + " }));";
+
+        webView.post(() -> webView.evaluateJavascript(script, null));
     }
 }

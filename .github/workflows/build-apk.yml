@@ -94,6 +94,22 @@ jobs:
                   svc.set(f'{{{ANDROID_NS}}}stopWithTask', 'false')
                   svc.set(f'{{{ANDROID_NS}}}foregroundServiceType', 'dataSync')
                   app.append(svc)
+              vpn_name = 'com.hevertpereira.aegisai.AegisVpnService'
+              has_vpn = any(
+                  s.attrib.get(f'{{{ANDROID_NS}}}name') == vpn_name
+                  for s in app.findall('service')
+              )
+              if not has_vpn:
+                  vpn = ET.Element('service')
+                  vpn.set(f'{{{ANDROID_NS}}}name', vpn_name)
+                  vpn.set(f'{{{ANDROID_NS}}}enabled', 'true')
+                  vpn.set(f'{{{ANDROID_NS}}}exported', 'true')
+                  vpn.set(f'{{{ANDROID_NS}}}permission', 'android.permission.BIND_VPN_SERVICE')
+                  vpn.set(f'{{{ANDROID_NS}}}foregroundServiceType', 'dataSync')
+                  intent_filter = ET.SubElement(vpn, 'intent-filter')
+                  action = ET.SubElement(intent_filter, 'action')
+                  action.set(f'{{{ANDROID_NS}}}name', 'android.net.VpnService')
+                  app.append(vpn)
           tree.write(manifest_path, encoding='utf-8', xml_declaration=True)
           PY
           for dir in android/app/src/main/res/mipmap-mdpi android/app/src/main/res/mipmap-hdpi android/app/src/main/res/mipmap-xhdpi android/app/src/main/res/mipmap-xxhdpi android/app/src/main/res/mipmap-xxxhdpi; do

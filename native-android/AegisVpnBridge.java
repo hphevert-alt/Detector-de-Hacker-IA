@@ -6,76 +6,117 @@ import android.webkit.JavascriptInterface;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 
-/**
- * Ponte JavaScript exposta a interface web como window.AegisNativeVpn.
- * Salva a politica JSON no armazenamento privado e pede ao MainActivity
- * para iniciar/parar o AegisVpnService (fluxo de permissao de VPN).
- */
 public class AegisVpnBridge {
-    public interface Callback {
-        void onRequestStart();
-        void onRequestStop();
-        void onPolicyUpdated();
+
+    public interface PolicyCallback {
+        void accept(File policyFile);
     }
+
+    public interface StopCallback {
+        void run();
+    }
+
+    public interface RunningProvider {
+        boolean isRunning();
+    }
+
+    public static final String POLICY_FILENAME = "aegis-policy.json";
 
     private final Context context;
-    private final Callback callback;
+    private final PolicyCallback onRequestStartVpn;
+    private final PolicyCallback onRequestReloadPolicy;
+    private final StopCallback onRequestStopVpn;
+    private final RunningProvider isVpnRunningProvider;
 
-    public AegisVpnBridge(Context context, Callback callback) {
+    public AegisVpnBridge(
+        Context context,
+        PolicyCallback onRequestStartVpn,
+        PolicyCallback onRequestReloadPolicy,
+        StopCallback onRequestStopVpn,
+        RunningProvider isVpnRunningProvider
+    ) {
         this.context = context.getApplicationContext();
-        this.callback = callback;
+        this.onRequestStartVpn = onRequestStartVpn;
+        this.onRequestReloadPolicy = onRequestReloadPolicy;
+        this.onRequestStopVpn = onRequestStopVpn;
+        this.isVpnRunningProvider = isVpnRunningProvider;
     }
 
-    private File policyFile() {
-        return new File(context.getFilesDir(), AegisVpnService.POLICY_FILENAME);
+    private File getPolicyFile() {
+        return new File(context.getFilesDir(), POLICY_FILENAME);
+    }
+
+    private File writeValidatedPolicy(String policyJson) throws Exception {
+        if (policyJson == null || policyJson.trim().isEmpty()) {
+            throw new IllegalArgumentException("JSON de politica vazio.");
+        }
+        JSONObject parsed = new JSONObject(policyJson);
+        if (!parsed.has("rules")) {
+            throw new IllegalArgumentException("JSON invalido: campo 'rules' ausente.");
+        }
+        File targetFile = getPolicyFile();
+        try (FileOutputStream fos = new FileOutputStream(targetFile)) {
+            fos.write(policyJson.getBytes(StandardCharsets.UTF_8));
+            fos.flush();
+        }
+        return targetFile;
+    }
+
+    private static String escapeJson(String raw) {
+        if (raw == null) return "Erro desconhecido";
+        return raw
+            .replace("\\", "\\\\")
+            .replace("\"", "'")
+            .replace("\r", " ")
+            .replace("\n", " ");
     }
 
     @JavascriptInterface
     public String startVpnWithPolicy(String policyJson) {
         try {
-            JSONObject parsed = new JSONObject(policyJson);
-            if (!parsed.has("rules")) {
-                return "{\"ok\":false,\"error\":\"JSON invalido: campo 'rules' ausente.\"}";
+            File targetFile = writeValidatedPolicy(policyJson);
+            if (onRequestStartVpn != null) {
+                onRequestStartVpn.accept(targetFile);
             }
-            Files.write(policyFile().toPath(), policyJson.getBytes(StandardCharsets.UTF_8));
-            callback.onRequestStart();
-            return "{\"ok\":true,\"pendingPermission\":true}";
+            boolean alreadyRunning = isVpnRunningProvider != null && isVpnRunningProvider.isRunning();
+            return "{\"ok\":true,\"pendingPermission\":" + (!alreadyRunning) + "}";
         } catch (Exception e) {
-            return "{\"ok\":false,\"error\":\"" + safe(e.getMessage()) + "\"}";
+            return "{\"ok\":false,\"error\":\"" + escapeJson(e.getMessage()) + "\"}";
         }
     }
 
     @JavascriptInterface
     public String updatePolicyJson(String policyJson) {
         try {
-            JSONObject parsed = new JSONObject(policyJson);
-            if (!parsed.has("rules")) {
-                return "{\"ok\":false,\"error\":\"JSON invalido: campo 'rules' ausente.\"}";
+            File targetFile = writeValidatedPolicy(policyJson);
+            if (isVpnRunningProvider != null && isVpnRunningProvider.isRunning() && onRequestReloadPolicy != null) {
+                onRequestReloadPolicy.accept(targetFile);
             }
-            Files.write(policyFile().toPath(), policyJson.getBytes(StandardCharsets.UTF_8));
-            callback.onPolicyUpdated();
             return "{\"ok\":true,\"updated\":true}";
         } catch (Exception e) {
-            return "{\"ok\":false,\"error\":\"" + safe(e.getMessage()) + "\"}";
+            return "{\"ok\":false,\"error\":\"" + escapeJson(e.getMessage()) + "\"}";
         }
     }
 
     @JavascriptInterface
     public String stopVpn() {
-        callback.onRequestStop();
-        return "{\"ok\":true,\"running\":false}";
+        try {
+            if (onRequestStopVpn != null) {
+                onRequestStopVpn.run();
+            }
+            return "{\"ok\":true,\"running\":false}";
+        } catch (Exception e) {
+            return "{\"ok\":false,\"error\":\"" + escapeJson(e.getMessage()) + "\"}";
+        }
     }
 
     @JavascriptInterface
     public String getVpnStatus() {
-        boolean running = AegisVpnService.isRunning(context);
-        return "{\"running\":" + running + ",\"hasPolicyFile\":" + policyFile().exists() + "}";
-    }
-
-    private String safe(String msg) {
-        return msg == null ? "erro" : msg.replace("\"", "'").replace("\\", "/");
+        File file = getPolicyFile();
+        boolean running = isVpnRunningProvider != null && isVpnRunningProvider.isRunning();
+        return "{\"running\":" + running + ",\"hasPolicyFile\":" + file.exists() + "}";
     }
 }
